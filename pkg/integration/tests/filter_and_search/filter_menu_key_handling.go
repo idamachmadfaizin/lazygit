@@ -57,6 +57,7 @@ var FilterMenuKeyHandling = NewIntegrationTest(NewIntegrationTestArgs{
 		// The keys that can't be typed keep driving the menu
 		t.GlobalPress(config.Keybinding{"<c-u>"})
 		navigates("<down>", "<up>")
+		navigates("<c-j>", "<c-k>")
 		navigates("<pgdown>", "<pgup>")
 		navigates("<end>", "<home>")
 
