@@ -26,6 +26,18 @@ var FilterRecentRepos = NewIntegrationTest(NewIntegrationTestArgs{
 		shell.CloneNonBare("target")
 	},
 	Run: func(t *TestDriver, keys config.KeybindingConfig) {
+		t.ExpectPopup().Menu().Title(Equals("Recent repositories"))
+
+		// j and k are filter text right away rather than navigation, and stay so
+		// after escape has cleared the filter
+		t.GlobalPress(config.Keybinding{"j"})
+		t.Views().MenuFilter().Content(Equals("j"))
+		t.GlobalPress(keys.Universal.Return)
+		t.Views().MenuFilter().IsInvisible()
+		t.GlobalPress(config.Keybinding{"k"})
+		t.Views().MenuFilter().Content(Equals("k"))
+		t.GlobalPress(keys.Universal.Return)
+
 		t.ExpectPopup().Menu().
 			Title(Equals("Recent repositories")).
 			Filter("target").

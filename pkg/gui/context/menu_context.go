@@ -66,6 +66,7 @@ type MenuViewModel struct {
 	keybindingsTakePrecedence bool
 	filterAsYouType           bool
 	filterStarted             bool
+	printableKeysAlwaysFilter bool
 	onCancel                  func() error
 	*FilteredListViewModel[*types.MenuItem]
 }
@@ -159,12 +160,18 @@ func (self *MenuViewModel) FilterAsYouType() bool {
 	return self.filterAsYouType
 }
 
+// See CreateMenuOptions.PrintableKeysAlwaysFilter. Must be set before
+// SetFilterAsYouType, which applies it.
+func (self *MenuViewModel) SetPrintableKeysAlwaysFilter(value bool) {
+	self.printableKeysAlwaysFilter = value
+}
+
 // Whether the user has started to filter, which is when the filter row appears.
 func (self *MenuViewModel) SetFilterStarted(value bool) {
 	self.filterStarted = value
 	// As long as there is nothing to type into, printable keys keep driving the
 	// menu, so that the configured navigation keys work like in any other menu.
-	self.c.Views().MenuFilter.KeybindOnEdit = !value
+	self.c.Views().MenuFilter.KeybindOnEdit = !value && !self.printableKeysAlwaysFilter
 }
 
 func (self *MenuViewModel) FilterStarted() bool {

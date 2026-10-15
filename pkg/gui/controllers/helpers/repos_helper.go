@@ -345,6 +345,8 @@ func (self *ReposHelper) CreateRecentReposMenu() error {
 		Title:           self.c.Tr.RecentRepos,
 		Items:           menuItems,
 		FilterAsYouType: true,
+		// a repo is picked by typing its name, so every letter should count
+		PrintableKeysAlwaysFilter: true,
 	})
 }
 

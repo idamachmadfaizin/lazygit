@@ -222,6 +222,10 @@ type CreateMenuOptions struct {
 	// menus whose items don't have keybindings of their own, because those keys
 	// would clash with typing.
 	FilterAsYouType bool
+	// if true, printable keys such as j and k go into the filter even before the
+	// user has started typing, instead of driving the menu. Only together with
+	// FilterAsYouType; the menu is then navigated with the non-printable keys.
+	PrintableKeysAlwaysFilter bool
 }
 
 type CreatePopupPanelOpts struct {
