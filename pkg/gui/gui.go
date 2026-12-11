@@ -17,6 +17,7 @@ import (
 
 	"github.com/jesseduffield/lazycore/pkg/boxlayout"
 	appTypes "github.com/jesseduffield/lazygit/pkg/app/types"
+	"github.com/jesseduffield/lazygit/pkg/cleanup"
 	"github.com/jesseduffield/lazygit/pkg/commands"
 	"github.com/jesseduffield/lazygit/pkg/commands/git_commands"
 	"github.com/jesseduffield/lazygit/pkg/commands/git_config"
@@ -121,6 +122,10 @@ type Gui struct {
 	// the extras window contains things like the command log
 	ShowExtrasWindow bool
 
+	// The sizes of the side panels that the user set, for each layout (see
+	// config.AppState.SidePanelSizes)
+	SidePanelSizes map[config.SidePanelLayout][]config.SidePanelSize
+
 	PopupHandler types.IPopupHandler
 
 	// Bumped every time we switch to a different repository (in resetState).
@@ -152,8 +157,6 @@ type Gui struct {
 	// for accessing the gui's state from outside this package
 	stateAccessor *StateAccessor
 
-	Updating bool
-
 	c       *helpers.HelperCommon
 	helpers *helpers.Helpers
 
@@ -174,14 +177,6 @@ func (self *StateAccessor) GetRepoPathStack() *utils.Stack[types.RepoLocation] {
 	return self.gui.RepoPathStack
 }
 
-func (self *StateAccessor) GetUpdating() bool {
-	return self.gui.Updating
-}
-
-func (self *StateAccessor) SetUpdating(value bool) {
-	self.gui.Updating = value
-}
-
 func (self *StateAccessor) GetRepoState() types.IRepoStateAccessor {
 	return self.gui.State
 }
@@ -200,6 +195,14 @@ func (self *StateAccessor) GetShowExtrasWindow() bool {
 
 func (self *StateAccessor) SetShowExtrasWindow(value bool) {
 	self.gui.ShowExtrasWindow = value
+}
+
+func (self *StateAccessor) GetSidePanelSizes() map[config.SidePanelLayout][]config.SidePanelSize {
+	return self.gui.SidePanelSizes
+}
+
+func (self *StateAccessor) SetSidePanelSizes(value map[config.SidePanelLayout][]config.SidePanelSize) {
+	self.gui.SidePanelSizes = value
 }
 
 func (self *StateAccessor) GetRetainOriginalDir() bool {
@@ -381,10 +384,14 @@ func (gui *Gui) onNewRepo(startArgs appTypes.StartArgs, contextKey types.Context
 
 	gui.resetHelpersAndControllers()
 	gui.resetKeybindings()
+	gui.toastIgnoredConfigFiles()
 
 	gui.g.SetFocusHandler(func(Focused bool) error {
 		if Focused {
 			gui.git.Config.DropConfigCache()
+
+			// Another lazygit instance may have changed the sizes of the side panels
+			gui.loadSidePanelSizes()
 
 			oldConfig := gui.Config.GetUserConfig()
 			reloadErr, didChange := gui.Config.ReloadChangedUserConfigFiles()
@@ -393,6 +400,7 @@ func (gui *Gui) onNewRepo(startArgs appTypes.StartArgs, contextKey types.Context
 				reloadErr = gui.onUserConfigLoaded()
 				gui.reloadSidePanels()
 				gui.resetKeybindings()
+				gui.toastIgnoredConfigFiles()
 
 				if err := gui.checkForChangedConfigsThatDontAutoReload(oldConfig, gui.Config.GetUserConfig()); err != nil {
 					return err
@@ -404,6 +412,7 @@ func (gui *Gui) onNewRepo(startArgs appTypes.StartArgs, contextKey types.Context
 			return reloadErr
 		}
 
+		gui.helpers.SidePanelResize.OnFocusLost()
 		return nil
 	})
 
@@ -420,6 +429,10 @@ func (gui *Gui) onNewRepo(startArgs appTypes.StartArgs, contextKey types.Context
 				return gui.helpers.Diff.EditFileOfDiffAtLine(filepath, lineNumber, viewname)
 			}
 			return gui.helpers.Diff.EditFilesOfDiff([]string{filepath})
+		}
+
+		if url == helpers.UpdateNoteLink {
+			return gui.helpers.Update.ShowUpdateMenu()
 		}
 
 		if entry, ok := strings.CutPrefix(url, helpers.DiffStatLinkScheme); ok {
@@ -494,13 +507,40 @@ func (gui *Gui) getPerRepoConfigFiles() []*config.ConfigFile {
 	dir := filepath.Dir(prevDir)
 	for dir != prevDir {
 		repoConfigFiles = utils.Prepend(repoConfigFiles, &config.ConfigFile{
-			Path:   filepath.Join(dir, ".lazygit.yml"),
-			Policy: config.ConfigFilePolicySkipIfMissing,
+			Path:         filepath.Join(dir, ".lazygit.yml"),
+			Policy:       config.ConfigFilePolicySkipIfMissing,
+			ShouldIgnore: gui.isTrackedByEnclosingRepo,
 		})
 		prevDir = dir
 		dir = filepath.Dir(dir)
 	}
 	return repoConfigFiles
+}
+
+// A .lazygit.yml in a parent directory is for config that the user wants to
+// apply to all repos below that directory. If git tracks the file, it comes
+// from a repository's content instead; for example, the parent directories of
+// a submodule include the superproject's working tree. Anybody who can commit
+// to that repository could then make lazygit run commands of their choosing,
+// so we don't load such a file.
+func (gui *Gui) isTrackedByEnclosingRepo(path string) bool {
+	isTracked, err := git_commands.IsTrackedByEnclosingRepo(gui.os.Cmd, path)
+	if err != nil {
+		gui.c.Log.WithError(err).Warnf("Couldn't tell whether git tracks %s, so we don't load it", path)
+		return true
+	}
+	return isTracked
+}
+
+func (gui *Gui) toastIgnoredConfigFiles() {
+	paths := gui.Config.GetIgnoredUserConfigPaths()
+	if len(paths) == 0 {
+		return
+	}
+
+	gui.c.ErrorToast(utils.ResolvePlaceholderString(gui.c.Tr.IgnoredTrackedConfigFiles, map[string]string{
+		"paths": strings.Join(paths, ", "),
+	}))
 }
 
 func (gui *Gui) onUserConfigLoaded() error {
@@ -537,7 +577,7 @@ func (gui *Gui) onUserConfigLoaded() error {
 	// originally we could only hide the command log permanently via the config
 	// but now we do it via state. So we need to still support the config for the
 	// sake of backwards compatibility. We're making use of short circuiting here
-	gui.ShowExtrasWindow = userConfig.Gui.ShowCommandLog && !gui.c.GetAppState().HideCommandLog
+	gui.ShowExtrasWindow = userConfig.Gui.ShowCommandLog && !gui.c.ReadAppState().HideCommandLog
 
 	if userConfig.Gui.NerdFontsVersion != "" {
 		icons.SetNerdFontsVersion(userConfig.Gui.NerdFontsVersion)
@@ -650,7 +690,7 @@ func (gui *Gui) resetState(startArgs appTypes.StartArgs) types.Context {
 			PullRequestsMap:       make(map[string]*models.GithubPullRequest),
 		},
 		Modes: &types.Modes{
-			Filtering:        filtering.New(startArgs.FilterPath, ""),
+			Filtering:        filtering.New(startArgs.FilterPath, "", worktreePath),
 			CherryPicking:    gui.cherryPicking,
 			Diffing:          diffing.New(),
 			MarkedBaseCommit: marked_base_commit.New(),
@@ -666,7 +706,7 @@ func (gui *Gui) resetState(startArgs appTypes.StartArgs) types.Context {
 
 	gui.applySidePanelConfig()
 
-	return initialContext(contextTree, startArgs)
+	return initialContext(contextTree, startArgs, gui.git.Bisect.GetInfo().Started())
 }
 
 func (gui *Gui) loadCachedPullRequests() []*models.GithubPullRequest {
@@ -754,7 +794,7 @@ func parseScreenModeArg(screenModeArg string) types.ScreenMode {
 	}
 }
 
-func initialContext(contextTree *context.ContextTree, startArgs appTypes.StartArgs) types.IListContext {
+func initialContext(contextTree *context.ContextTree, startArgs appTypes.StartArgs, bisectStarted bool) types.IListContext {
 	var initialContext types.IListContext = contextTree.Files
 
 	if startArgs.FilterPath != "" {
@@ -772,6 +812,10 @@ func initialContext(contextTree *context.ContextTree, startArgs appTypes.StartAr
 		default:
 			panic("unhandled git arg")
 		}
+	} else if bisectStarted {
+		// The commits panel shows how far the bisect has got, and the user
+		// marks the commits to test there
+		initialContext = contextTree.LocalCommits
 	}
 
 	return initialContext
@@ -838,10 +882,6 @@ func NewGui(
 			gui.onUIThread(func() error { return gui.createMenu(opts) })
 			return nil
 		},
-		func(message string, f func(gocui.Task) error) { gui.helpers.AppStatus.WithWaitingStatus(message, f) },
-		func(opts types.WaitingStatusOpts, f func(gocui.Task) error) {
-			gui.helpers.AppStatus.WithWaitingStatusBlockingInput(opts, f)
-		},
 		func(message string, kind types.ToastKind) { gui.helpers.AppStatus.Toast(message, kind) },
 		func() string { return gui.Views.Prompt.TextArea.GetContent() },
 		func() bool { return gui.c.InDemo() },
@@ -870,9 +910,15 @@ func NewGui(
 	gui.BackgroundRoutineMgr = &BackgroundRoutineMgr{gui: gui}
 	gui.stateAccessor = &StateAccessor{gui: gui}
 
+	gui.loadSidePanelSizes()
+
 	gui.diffRendererConfig = config.NewDiffRendererConfigManager(func() *config.UserConfig { return gui.UserConfig() })
 
 	return gui, nil
+}
+
+func (gui *Gui) loadSidePanelSizes() {
+	gui.SidePanelSizes = helpers.ValidSidePanelSizes(gui.c.ReadAppState().SidePanelSizes)
 }
 
 var RuneReplacements = map[rune]string{
@@ -952,6 +998,7 @@ func (gui *Gui) Run(startArgs appTypes.StartArgs) error {
 	if err != nil {
 		return err
 	}
+	cleanup.StopHandlingInterrupts()
 
 	gui.g = g
 	defer gui.g.Close()
@@ -972,6 +1019,13 @@ func (gui *Gui) Run(startArgs appTypes.StartArgs) error {
 		gui.helpers.Diff.RenderToMainAgain()
 		return nil
 	})
+
+	gui.g.OnMouseMove = func(x, y int) {
+		gui.helpers.SidePanelResize.OnMouseMove(x, y)
+	}
+	gui.g.InterceptMouse = func(ev gocui.MouseEvent) bool {
+		return gui.helpers.SidePanelResize.InterceptMouse(ev)
+	}
 
 	gui.g.ShouldHandleMouseEvent = func(view *gocui.View, key gocui.KeyName) bool {
 		if gui.helpers.Confirmation.IsPopupPanelFocused() && gui.currentViewName() != view.Name() &&
@@ -1044,9 +1098,13 @@ func (gui *Gui) RunAndHandleError(startArgs appTypes.StartArgs) error {
 			// so that they don't outlive lazygit.
 			oscommands.TerminateLivePtys()
 
+			// Don't exit in the middle of replacing the executable with an
+			// update, or the user might be left without a lazygit binary
+			gui.Updater.WaitForInstallToFinish()
+
 			close(gui.stopChan)
 
-			if errors.Is(err, gocui.ErrQuit) && !errors.As(err, &types.ErrQuitWithMessage{}) {
+			if errors.Is(err, gocui.ErrQuit) && !errors.As(err, new(*types.ErrQuitWithMessage)) {
 				if gui.c.State().GetRetainOriginalDir() {
 					if err := gui.helpers.RecordDirectory.RecordDirectory(gui.InitialDir); err != nil {
 						return err
@@ -1184,10 +1242,11 @@ func (gui *Gui) showIntroPopupMessage() {
 
 	gui.c.OnUIThread(func() error {
 		onConfirm := func() error {
-			gui.c.GetAppState().StartupPopupVersion = StartupPopupVersion
-			err := gui.c.SaveAppState()
+			gui.c.UpdateAppState(func(state *config.AppState) {
+				state.StartupPopupVersion = StartupPopupVersion
+			})
 			gui.waitForIntro.Done()
-			return err
+			return nil
 		}
 
 		introMessage := utils.ResolvePlaceholderString(
@@ -1218,7 +1277,7 @@ func (gui *Gui) showBreakingChangesMessage() {
 	}
 
 	last := &types.VersionNumber{}
-	lastVersionStr := gui.c.GetAppState().LastVersion
+	lastVersionStr := gui.c.ReadAppState().LastVersion
 	// If there's no saved last version, we show all release notes. This is for
 	// people upgrading from a version before we started to save lastVersion.
 	// First time new users won't see the release notes because we show them the

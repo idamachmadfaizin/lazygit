@@ -32,7 +32,7 @@ type AppConfig struct {
 	userConfigFiles        []*ConfigFile
 	userConfigDir          string
 	tempDir                string
-	appState               *AppState
+	appStatePath           string
 	githubPullRequestCache *githubPullRequestCache
 }
 
@@ -46,13 +46,14 @@ type AppConfigurer interface {
 
 	GetUserConfig() *UserConfig
 	GetUserConfigPaths() []string
+	GetIgnoredUserConfigPaths() []string
 	GetUserConfigDir() string
 	ReloadUserConfigForRepo(repoConfigFiles []*ConfigFile) error
 	ReloadChangedUserConfigFiles() (error, bool)
 	GetTempDir() string
 
-	GetAppState() *AppState
-	SaveAppState() error
+	ReadAppState() (*AppState, error)
+	UpdateAppState(update func(state *AppState)) error
 	GetCachedGithubPullRequests(repoPath string) ([]CachedPullRequest, error)
 	SaveCachedGithubPullRequests(repoPath string, pullRequests []CachedPullRequest) error
 }
@@ -66,10 +67,16 @@ const (
 )
 
 type ConfigFile struct {
-	Path    string
-	Policy  ConfigFilePolicy
+	Path   string
+	Policy ConfigFilePolicy
+
+	// If set, it is called each time the file is about to be loaded (but not if
+	// it doesn't exist), and the file is not loaded if it returns true.
+	ShouldIgnore func(path string) bool
+
 	modDate time.Time
 	exists  bool
+	ignored bool
 }
 
 // NewAppConfig makes a new app config
@@ -107,7 +114,7 @@ func NewAppConfig(
 		return nil, err
 	}
 
-	appState, err := loadAppState()
+	appStatePath, err := appStateFilePath()
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +131,7 @@ func NewAppConfig(
 		userConfigFiles:        configFiles,
 		userConfigDir:          configDir,
 		tempDir:                tempDir,
-		appState:               appState,
+		appStatePath:           appStatePath,
 		githubPullRequestCache: githubPullRequestCache,
 	}
 
@@ -179,6 +186,7 @@ func loadUserConfig(configFiles []*ConfigFile, base *UserConfig, isGuiInitialize
 
 			case ConfigFilePolicySkipIfMissing:
 				configFile.exists = false
+				configFile.ignored = false
 				continue
 
 			case ConfigFilePolicyCreateIfMissing:
@@ -199,6 +207,11 @@ func loadUserConfig(configFiles []*ConfigFile, base *UserConfig, isGuiInitialize
 				}
 				configFile.modDate = statInfo.ModTime()
 			}
+		}
+
+		configFile.ignored = configFile.ShouldIgnore != nil && configFile.ShouldIgnore(path)
+		if configFile.ignored {
+			continue
 		}
 
 		content, err := os.ReadFile(path)
@@ -378,6 +391,11 @@ func computeMigratedConfig(path string, content []byte, changes *ChangesSet) ([]
 	}
 
 	err = migratePagersToDiffRenderers(&rootNode, changes)
+	if err != nil {
+		return nil, false, fmt.Errorf("Couldn't migrate config file at `%s`: %w", path, err)
+	}
+
+	err = migrateSkipHookPrefix(&rootNode, changes)
 	if err != nil {
 		return nil, false, fmt.Errorf("Couldn't migrate config file at `%s`: %w", path, err)
 	}
@@ -648,6 +666,45 @@ func migratePagersToDiffRenderers(rootNode *yaml.Node, changes *ChangesSet) erro
 	})
 }
 
+// git.skipHookPrefixes replaced git.skipHookPrefix, a single string. Turn the
+// string into a list with one entry; an empty string meant no prefix, so it
+// becomes an empty list. If the file has git.skipHookPrefixes already, leave
+// both alone.
+func migrateSkipHookPrefix(rootNode *yaml.Node, changes *ChangesSet) error {
+	return yaml_utils.TransformNode(rootNode, []string{"git"}, func(gitNode *yaml.Node) error {
+		keyNode, valueNode := yaml_utils.LookupKey(gitNode, "skipHookPrefix")
+		if keyNode == nil || valueNode.Kind != yaml.ScalarNode || valueNode.Tag != "!!str" {
+			return nil
+		}
+
+		if newKeyNode, _ := yaml_utils.LookupKey(gitNode, "skipHookPrefixes"); newKeyNode != nil {
+			return nil
+		}
+
+		keyNode.Value = "skipHookPrefixes"
+		var content []*yaml.Node
+		if valueNode.Value != "" {
+			content = []*yaml.Node{{
+				Kind:  yaml.ScalarNode,
+				Tag:   "!!str",
+				Style: valueNode.Style,
+				Value: valueNode.Value,
+			}}
+		}
+		valueNode.Kind = yaml.SequenceNode
+		valueNode.Tag = "!!seq"
+		valueNode.Style = 0
+		valueNode.Value = ""
+		valueNode.Content = content
+		// yaml writes the line comment of a list in the wrong place, so attach
+		// it to the key
+		keyNode.LineComment, valueNode.LineComment = valueNode.LineComment, ""
+		changes.Add("Converted 'git.skipHookPrefix' to 'git.skipHookPrefixes'")
+
+		return nil
+	})
+}
+
 // The deprecated gui.branchColors matched its keys against the part of a branch
 // name before the first slash. Turn each key into a pattern that matches the
 // same branches. If the file has a non-empty gui.branchColorPatterns,
@@ -721,11 +778,6 @@ func (c *AppConfig) GetUserConfig() *UserConfig {
 	return c.userConfig
 }
 
-// GetAppState returns the app state
-func (c *AppConfig) GetAppState() *AppState {
-	return c.appState
-}
-
 func (c *AppConfig) GetCachedGithubPullRequests(repoPath string) ([]CachedPullRequest, error) {
 	if c.githubPullRequestCache == nil {
 		return nil, nil
@@ -742,7 +794,15 @@ func (c *AppConfig) SaveCachedGithubPullRequests(repoPath string, pullRequests [
 
 func (c *AppConfig) GetUserConfigPaths() []string {
 	return lo.FilterMap(c.userConfigFiles, func(f *ConfigFile, _ int) (string, bool) {
-		return f.Path, f.exists
+		return f.Path, f.exists && !f.ignored
+	})
+}
+
+// The paths of the config files that exist, but weren't loaded because their
+// ShouldIgnore function returned true.
+func (c *AppConfig) GetIgnoredUserConfigPaths() []string {
+	return lo.FilterMap(c.userConfigFiles, func(f *ConfigFile, _ int) (string, bool) {
+		return f.Path, f.ignored
 	})
 }
 
@@ -826,59 +886,6 @@ func stateFilePath(filename string) (string, error) {
 	return xdg.StateFile(filepath.Join("lazygit", filename))
 }
 
-// SaveAppState marshalls the AppState struct and writes it to the disk
-func (c *AppConfig) SaveAppState() error {
-	marshalledAppState, err := yaml.Marshal(c.appState)
-	if err != nil {
-		return err
-	}
-
-	filepath, err := stateFilePath(stateFileName)
-	if err != nil {
-		return err
-	}
-
-	err = os.WriteFile(filepath, marshalledAppState, 0o644)
-	if err != nil && os.IsPermission(err) {
-		// apparently when people have read-only permissions they prefer us to fail silently
-		return nil
-	}
-
-	return err
-}
-
-var stateFileName = "state.yml"
-
-// loadAppState loads recorded AppState from file
-func loadAppState() (*AppState, error) {
-	appState := getDefaultAppState()
-
-	filepath, err := stateFilePath(stateFileName)
-	if err != nil {
-		if os.IsPermission(err) {
-			// apparently when people have read-only permissions they prefer us to fail silently
-			return appState, nil
-		}
-		return nil, err
-	}
-
-	appStateBytes, err := os.ReadFile(filepath)
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-
-	if len(appStateBytes) == 0 {
-		return appState, nil
-	}
-
-	err = yaml.Unmarshal(appStateBytes, appState)
-	if err != nil {
-		return nil, err
-	}
-
-	return appState, nil
-}
-
 // SaveGlobalUserConfig saves the UserConfig back to disk. This is only used in
 // integration tests, so we are a bit sloppy with error handling.
 func (c *AppConfig) SaveGlobalUserConfig() {
@@ -895,25 +902,6 @@ func (c *AppConfig) SaveGlobalUserConfig() {
 	if err != nil {
 		log.Fatalf("error saving user config: %v", err)
 	}
-}
-
-// AppState stores data between runs of the app like when the last update check
-// was performed and which other repos have been checked out
-type AppState struct {
-	LastUpdateCheck     int64
-	RecentRepos         []string
-	StartupPopupVersion int
-	LastVersion         string // this is the last version the user was using, for the purpose of showing release notes
-
-	// these are for shell commands typed in directly, not for custom commands in the lazygit config.
-	// For backwards compatibility we keep the old name in yaml files.
-	ShellCommandsHistory []string `yaml:"customcommandshistory"`
-
-	HideCommandLog bool
-}
-
-func getDefaultAppState() *AppState {
-	return &AppState{}
 }
 
 func LogPath() (string, error) {

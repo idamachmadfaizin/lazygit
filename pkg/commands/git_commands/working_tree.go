@@ -361,6 +361,11 @@ func (self *WorkingTreeCommands) DiscardUnstagedFileChanges(file *models.File) e
 	return self.cmd.New(cmdArgs).Run()
 }
 
+// DiscardUnstagedChanges discards the unstaged changes of the given files
+func (self *WorkingTreeCommands) DiscardUnstagedChanges(paths []string) error {
+	return runGitCmdOnPaths("checkout", paths, self.cmd)
+}
+
 // Escapes special characters in a filename for gitignore and exclude files, and prepends `/`
 func escapeFilename(filename string) string {
 	re := regexp.MustCompile(`^[!#]|[\[\]*]`)
@@ -403,10 +408,59 @@ func (self *WorkingTreeCommands) WorktreeFileDiffCmdObj(node models.IFile, mode 
 		Arg(fmt.Sprintf("--color=%s", mode.colorArg(self.diffRendererConfigManager))).
 		ArgIf(cached, "--cached").
 		ArgIf(noIndex, "--no-index").
+		// With diff.mnemonicPrefix, git puts 1/ and 2/ in front of the paths of a
+		// --no-index diff, for its first and second argument. Not every diff
+		// renderer strips these, and it then names the file 2/<path>. So use the
+		// prefixes that git uses for the file once it is added with --intent-to-add.
+		ArgIf(noIndex && self.config.GetDiffMnemonicPrefix(), "--src-prefix=i/", "--dst-prefix=w/").
 		Arg("--").
 		ArgIf(noIndex, "/dev/null").
 		Arg(paths...).
 		Dir(self.repoPaths.worktreePath).
+		ToArgv()
+
+	return self.cmd.New(cmdArgs).DontLog()
+}
+
+// NestedRepositoryStatusCmdObj returns the command that shows the status of a
+// git repository inside the working tree, for the main view
+func (self *WorkingTreeCommands) NestedRepositoryStatusCmdObj(path string) *oscommands.CmdObj {
+	cmdArgs := NewGitCmd("status").
+		Config("color.status=always").
+		Config("advice.statusHints=false").
+		Dir(path).
+		ToArgv()
+
+	return ForOtherRepo(self.cmd.New(cmdArgs)).DontLog()
+}
+
+// NestedRepositoryHasOwnGitDir reports whether the git repository at the given
+// path of the working tree keeps its git dir inside its directory, so that
+// discarding the directory discards the repository's history too. A submodule
+// or a worktree keeps it elsewhere.
+func (self *WorkingTreeCommands) NestedRepositoryHasOwnGitDir(path string) bool {
+	info, err := os.Stat(filepath.Join(self.repoPaths.worktreePath, path, ".git"))
+	return err == nil && info.IsDir()
+}
+
+// NestedRepositoryHasUncommittedChanges reports whether the git repository at
+// the given path of the working tree has changes that aren't committed,
+// including untracked files
+func (self *WorkingTreeCommands) NestedRepositoryHasUncommittedChanges(path string) (bool, error) {
+	cmdArgs := NewGitCmd("status").
+		Dir(path).
+		Arg("--porcelain", "--untracked-files=normal").
+		ToArgv()
+
+	output, err := ForOtherRepo(self.cmd.New(cmdArgs)).DontLog().RunWithOutput()
+	return strings.TrimSpace(output) != "", err
+}
+
+// UntrackedFilesCmdObj returns the command that lists the untracked files in
+// the given directory, for the main view
+func (self *WorkingTreeCommands) UntrackedFilesCmdObj(dirPath string) *oscommands.CmdObj {
+	cmdArgs := NewGitCmd("ls-files").
+		Arg("--others", "--exclude-standard", "--", dirPath).
 		ToArgv()
 
 	return self.cmd.New(cmdArgs).DontLog()

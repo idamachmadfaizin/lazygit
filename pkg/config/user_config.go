@@ -97,9 +97,9 @@ type GuiConfig struct {
 	SkipRewordInEditorWarning bool `yaml:"skipRewordInEditorWarning"`
 	// If true, switch to a different worktree without confirmation when checking out a branch that is checked out in that worktree
 	SkipSwitchWorktreeOnCheckoutWarning bool `yaml:"skipSwitchWorktreeOnCheckoutWarning"`
-	// Fraction of the total screen width to use for the left side section. You may want to pick a small number (e.g. 0.2) if you're using a narrow screen, so that you can see more of the main section.
-	// Number from 0 to 1.0.
-	SidePanelWidth float64 `yaml:"sidePanelWidth" jsonschema:"maximum=1,minimum=0"`
+	// Deprecated: drag the boundary between the side panels and the main view with the mouse instead.
+	// Until you do that, this is the fraction of the screen width (or of its height in portrait mode) that the side panels take up.
+	SidePanelWidth float64 `yaml:"sidePanelWidth" jsonschema:"deprecated,maximum=1,minimum=0"`
 	// If true, increase the height of the focused side window; creating an accordion effect.
 	ExpandFocusedSidePanel bool `yaml:"expandFocusedSidePanel"`
 	// The weight of the expanded side panel, relative to the other panels. 2 means twice as tall as the other panels. Only relevant if `expandFocusedSidePanel` is true.
@@ -326,8 +326,8 @@ type GitConfig struct {
 	Merging MergingConfig `yaml:"merging"`
 	// list of branches that are considered 'main' branches, used when displaying commits
 	MainBranches []string `yaml:"mainBranches" jsonschema:"uniqueItems=true"`
-	// Prefix to use when skipping hooks. E.g. if set to 'WIP', then pre-commit hooks will be skipped when the commit message starts with 'WIP'
-	SkipHookPrefix string `yaml:"skipHookPrefix"`
+	// Prefixes to use when skipping hooks. E.g. if set to ['WIP'], then pre-commit hooks will be skipped when the commit message starts with 'WIP'. The first entry in the array will be used for the "Commit changes without pre-commit hook" command.
+	SkipHookPrefixes []string `yaml:"skipHookPrefixes" jsonschema:"uniqueItems=true"`
 	// If true, periodically fetch from remote
 	AutoFetch bool `yaml:"autoFetch"`
 	// If true, periodically refresh files and submodules
@@ -424,6 +424,7 @@ type MergingConfig struct {
 	// Extra args passed to `git merge`, e.g. --no-ff
 	Args string `yaml:"args" jsonschema:"example=--no-ff"`
 	// The commit message to use for a squash merge commit. Can contain "{{selectedRef}}" and "{{currentBranch}}" placeholders.
+	// If HEAD is detached, "{{currentBranch}}" is the branch being rebased, or "HEAD" if no rebase is in progress.
 	SquashMergeMessage string `yaml:"squashMergeMessage"`
 }
 
@@ -458,6 +459,9 @@ type WorktreeConfig struct {
 
 type UpdateConfig struct {
 	// One of: 'prompt' (default) | 'background' | 'never'
+	// 'prompt': check for updates regularly, and remind you when there is one.
+	// 'background': like 'prompt', but if lazygit was installed from one of our release archives, install updates without asking.
+	// 'never': check for updates, and show a note in the bottom-right corner when there is one, but don't remind you of it.
 	Method string `yaml:"method" jsonschema:"enum=prompt,enum=background,enum=never"`
 	// Period in days between update checks
 	Days int64 `yaml:"days" jsonschema:"minimum=0"`
@@ -975,7 +979,7 @@ func GetDefaultConfigForPlatform(platform string) *UserConfig {
 			},
 			LocalBranchSortOrder:         "date",
 			RemoteBranchSortOrder:        "date",
-			SkipHookPrefix:               "WIP",
+			SkipHookPrefixes:             []string{"WIP"},
 			MainBranches:                 []string{"master", "main"},
 			AutoFetch:                    true,
 			AutoRefresh:                  true,
@@ -1004,7 +1008,7 @@ func GetDefaultConfigForPlatform(platform string) *UserConfig {
 		},
 		Update: UpdateConfig{
 			Method: "prompt",
-			Days:   14,
+			Days:   1,
 		},
 		ConfirmOnQuit:                false,
 		QuitOnTopLevelReturn:         false,

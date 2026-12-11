@@ -17,12 +17,17 @@ import (
 	"github.com/integrii/flaggy"
 	"github.com/jesseduffield/lazygit/pkg/app/daemon"
 	appTypes "github.com/jesseduffield/lazygit/pkg/app/types"
+	"github.com/jesseduffield/lazygit/pkg/cleanup"
 	"github.com/jesseduffield/lazygit/pkg/config"
 	"github.com/jesseduffield/lazygit/pkg/env"
+	"github.com/jesseduffield/lazygit/pkg/gui/types"
 	integrationTypes "github.com/jesseduffield/lazygit/pkg/integration/types"
 	"github.com/jesseduffield/lazygit/pkg/logs/tail"
+	"github.com/jesseduffield/lazygit/pkg/updates"
 	"github.com/jesseduffield/lazygit/pkg/utils"
 	"github.com/samber/lo"
+	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 	"gopkg.in/yaml.v3"
 )
 
@@ -52,32 +57,33 @@ type BuildInfo struct {
 
 func Start(buildInfo *BuildInfo, integrationTest integrationTypes.IntegrationTest) {
 	cliArgs := parseCliArgsAndEnvVars()
-	mergeBuildInfo(buildInfo)
+	goBuildInfo, _ := debug.ReadBuildInfo()
+	mergeBuildInfo(buildInfo, goBuildInfo)
 
 	if cliArgs.RepoPath != "" {
 		if cliArgs.WorkTree != "" || cliArgs.GitDir != "" {
-			log.Fatal("--path option is incompatible with the --work-tree and --git-dir options")
+			fatal("--path option is incompatible with the --work-tree and --git-dir options")
 		}
 
 		absRepoPath, err := filepath.Abs(cliArgs.RepoPath)
 		if err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
 
 		if isRepo, err := isDirectoryAGitRepository(absRepoPath); err != nil || !isRepo {
-			log.Fatal(absRepoPath + " is not a valid git repository.")
+			fatal(absRepoPath + " is not a valid git repository.")
 		}
 
 		cliArgs.GitDir = filepath.Join(absRepoPath, ".git")
 		err = os.Chdir(absRepoPath)
 		if err != nil {
-			log.Fatalf("Failed to change directory to %s: %v", absRepoPath, err)
+			fatalf("Failed to change directory to %s: %v", absRepoPath, err)
 		}
 	} else if cliArgs.WorkTree != "" {
 		env.SetWorkTreeEnv(cliArgs.WorkTree)
 
 		if err := os.Chdir(cliArgs.WorkTree); err != nil {
-			log.Fatalf("Failed to change directory to %s: %v", cliArgs.WorkTree, err)
+			fatalf("Failed to change directory to %s: %v", cliArgs.WorkTree, err)
 		}
 	}
 
@@ -105,7 +111,7 @@ func Start(buildInfo *BuildInfo, integrationTest integrationTypes.IntegrationTes
 	if cliArgs.PrintVersionInfo {
 		gitVersion := getGitVersionInfo()
 		fmt.Printf("commit=%s, build date=%s, build source=%s, version=%s, os=%s, arch=%s, git version=%s\n", buildInfo.Commit, buildInfo.Date, buildInfo.BuildSource, buildInfo.Version, runtime.GOOS, runtime.GOARCH, gitVersion)
-		os.Exit(0)
+		exit(0)
 	}
 
 	if cliArgs.PrintDefaultConfig {
@@ -113,41 +119,44 @@ func Start(buildInfo *BuildInfo, integrationTest integrationTypes.IntegrationTes
 		encoder := yaml.NewEncoder(&buf)
 		err := encoder.Encode(config.GetDefaultConfigForPlatform(config.KeybindingPlatform()))
 		if err != nil {
-			log.Fatal(err.Error())
+			fatal(err.Error())
 		}
 		fmt.Printf("%s\n", buf.String())
-		os.Exit(0)
+		exit(0)
 	}
 
 	if cliArgs.PrintConfigDir {
 		fmt.Printf("%s\n", config.ConfigDir())
-		os.Exit(0)
+		exit(0)
 	}
 
 	if cliArgs.TailLogs {
 		logPath, err := config.LogPath()
 		if err != nil {
-			log.Fatal(err.Error())
+			fatal(err.Error())
 		}
 
 		tail.TailLogs(logPath)
-		os.Exit(0)
+		exit(0)
 	}
+
+	cleanup.HandleTerminationSignals()
 
 	tempDirBase := getTempDirBase()
 	tempDir, err := os.MkdirTemp(tempDirBase, "lazygit-*")
 	if err != nil {
 		if os.IsPermission(err) {
-			log.Fatalf("Your temp directory (%s) is not writeable. Try if rebooting your machine fixes this.", tempDirBase)
+			fatalf("Your temp directory (%s) is not writeable. Try if rebooting your machine fixes this.", tempDirBase)
 		}
 
-		log.Fatal(err.Error())
+		fatal(err.Error())
 	}
 	defer os.RemoveAll(tempDir)
+	cleanup.OnTermination(func() { _ = os.RemoveAll(tempDir) })
 
 	appConfig, err := config.NewAppConfig("lazygit", buildInfo.Version, buildInfo.Commit, buildInfo.Date, buildInfo.BuildSource, cliArgs.Debug, tempDir)
 	if err != nil {
-		log.Fatal(err.Error())
+		fatal(err.Error())
 	}
 
 	if integrationTest != nil {
@@ -162,7 +171,7 @@ func Start(buildInfo *BuildInfo, integrationTest integrationTypes.IntegrationTes
 
 	common, err := NewCommon(appConfig, logger)
 	if err != nil {
-		log.Fatal(err)
+		fatal(err)
 	}
 
 	if cliArgs.Profile {
@@ -175,7 +184,29 @@ func Start(buildInfo *BuildInfo, integrationTest integrationTypes.IntegrationTes
 
 	parsedGitArg := parseGitArg(cliArgs.GitArg)
 
-	Run(appConfig, common, appTypes.NewStartArgs(cliArgs.FilterPath, parsedGitArg, cliArgs.ScreenMode, integrationTest))
+	Run(appConfig, common, appTypes.NewStartArgs(absFilterPath(cliArgs.FilterPath), parsedGitArg, cliArgs.ScreenMode, integrationTest))
+}
+
+// The filter path is relative to the directory that lazygit was started in,
+// but lazygit changes to the root of the worktree before it uses the path.
+// Make the path absolute so that it keeps pointing at the same file. Resolve
+// symlinks in the directory now, because git reports the worktree path with
+// symlinks resolved, and they can't be resolved later if the file doesn't
+// exist any more.
+func absFilterPath(path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+
+	dir, err := os.Getwd()
+	if err != nil {
+		return path
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+
+	return filepath.Join(dir, path)
 }
 
 func parseCliArgsAndEnvVars() *cliArgs {
@@ -263,7 +294,7 @@ func parseGitArg(gitArg string) appTypes.GitArg {
 		string(appTypes.GitArgStash),
 	}
 
-	log.Fatalf("Invalid git arg value: '%s'. Must be one of the following values: %s. e.g. 'lazygit status'. See 'lazygit --help'.",
+	fatalf("Invalid git arg value: '%s'. Must be one of the following values: %s. e.g. 'lazygit status'. See 'lazygit --help'.",
 		gitArg,
 		strings.Join(permittedValues, ", "),
 	)
@@ -277,7 +308,7 @@ func parseGitArg(gitArg string) appTypes.GitArg {
 // into the binary by default e.g. the git commit hash. So in this function
 // we merge the two together, giving priority to the stuff set by LDFLAGS.
 // Note: this mutates the argument passed in
-func mergeBuildInfo(buildInfo *BuildInfo) {
+func mergeBuildInfo(buildInfo *BuildInfo, goBuildInfo *debug.BuildInfo) {
 	// if the version has already been set by build flags then we'll honour that.
 	// chances are it's something like v0.31.0 which is more informative than a
 	// commit hash.
@@ -287,8 +318,7 @@ func mergeBuildInfo(buildInfo *BuildInfo) {
 
 	buildInfo.Version = "unversioned"
 
-	goBuildInfo, ok := debug.ReadBuildInfo()
-	if !ok {
+	if goBuildInfo == nil {
 		return
 	}
 
@@ -296,10 +326,21 @@ func mergeBuildInfo(buildInfo *BuildInfo) {
 		return setting.Key == "vcs.revision"
 	})
 	if ok {
+		// Built from a git checkout
 		buildInfo.Commit = revision.Value
-		// if lazygit was built from source we'll show the version as the
-		// abbreviated commit hash
-		buildInfo.Version = utils.ShortHash(revision.Value)
+		buildInfo.Version = devBuildVersion(goBuildInfo.Main.Version, revision.Value)
+	} else if _, err := types.ParseVersionNumber(goBuildInfo.Main.Version); err == nil {
+		// Built with `go install github.com/jesseduffield/lazygit@<version>`.
+		// Go doesn't record any VCS information in this case, but it does
+		// record the version of the module.
+		buildInfo.Version = strings.TrimPrefix(goBuildInfo.Main.Version, "v")
+		buildInfo.BuildSource = updates.BuildSourceGoInstall
+	} else if rev, err := module.PseudoVersionRev(goBuildInfo.Main.Version); err == nil {
+		// Built with `go install github.com/jesseduffield/lazygit@<branch>`.
+		// The module version is a pseudo-version, which contains the commit
+		// and the release that it is based on.
+		buildInfo.Commit = rev
+		buildInfo.Version = devBuildVersion(goBuildInfo.Main.Version, rev)
 	}
 
 	// if version hasn't been set we assume that neither has the date
@@ -309,6 +350,37 @@ func mergeBuildInfo(buildInfo *BuildInfo) {
 	if ok {
 		buildInfo.Date = time.Value
 	}
+}
+
+// devBuildVersion returns the version that we show for a build that isn't a
+// release: the release that it is based on, and the commit, e.g.
+// "v0.66.3+d0d00783", plus "-dirty" if it has uncommitted changes.
+// moduleVersion is the version that Go recorded for the main module: a
+// pseudo-version, or the tag of the commit, followed by "+dirty" if there were
+// uncommitted changes.
+func devBuildVersion(moduleVersion string, commit string) string {
+	moduleVersion, buildMetadata, _ := strings.Cut(moduleVersion, "+")
+	version := utils.ShortHash(commit)
+	if base := releaseBaseVersion(moduleVersion); base != "" {
+		version = base + "+" + version
+	}
+	if buildMetadata == "dirty" {
+		version += "-dirty"
+	}
+	return version
+}
+
+// releaseBaseVersion returns the release that a module version is, or is based
+// on, or "" if there is none
+func releaseBaseVersion(moduleVersion string) string {
+	if module.IsPseudoVersion(moduleVersion) {
+		base, _ := module.PseudoVersionBase(moduleVersion)
+		return base
+	}
+	if semver.IsValid(moduleVersion) {
+		return moduleVersion
+	}
+	return ""
 }
 
 func getGitVersionInfo() string {

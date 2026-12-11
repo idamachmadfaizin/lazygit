@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,29 +50,27 @@ func Run(
 
 	if err != nil {
 		if errorMessage, known := knownError(common.Tr, err); known {
-			log.Fatal(errorMessage)
+			fatal(errorMessage)
 		}
 		newErr := errors.Wrap(err, 0)
 		stackTrace := newErr.ErrorStack()
 		app.Log.Error(stackTrace)
 
-		log.Fatalf("%s: %s\n\n%s", common.Tr.ErrorOccurred, constants.Links.Issues, stackTrace)
+		fatalf("%s: %s\n\n%s", common.Tr.ErrorOccurred, constants.Links.Issues, stackTrace)
 	}
 }
 
 func NewCommon(config config.AppConfigurer, log *logrus.Entry) (*common.Common, error) {
 	userConfig := config.GetUserConfig()
-	appState := config.GetAppState()
 	// Initialize with English for the time being; the real translation set for
 	// the configured language will be read after reading the user config
 	tr := i18n.EnglishTranslationSet()
 
 	cmn := &common.Common{
-		Log:      log,
-		Tr:       tr,
-		AppState: appState,
-		Debug:    config.GetDebug(),
-		Fs:       afero.NewOsFs(),
+		Log:   log,
+		Tr:    tr,
+		Debug: config.GetDebug(),
+		Fs:    afero.NewOsFs(),
 	}
 	cmn.SetUserConfig(userConfig)
 	return cmn, nil
@@ -83,7 +80,7 @@ func NewLogger(debug bool) *logrus.Entry {
 	if debug {
 		logPath, err := config.LogPath()
 		if err != nil {
-			log.Fatal(err)
+			fatal(err)
 		}
 		return logs.NewDevelopmentLogger(logPath)
 	}
@@ -101,10 +98,7 @@ func NewApp(config config.AppConfigurer, test integrationTypes.IntegrationTest, 
 
 	app.OSCommand = oscommands.NewOSCommand(common, config, oscommands.GetPlatform(), oscommands.NewNullGuiIO(app.Log))
 
-	updater, err := updates.NewUpdater(common, config, app.OSCommand)
-	if err != nil {
-		return app, err
-	}
+	updater := updates.NewUpdater(common, config)
 
 	dirName, err := os.Getwd()
 	if err != nil {
@@ -168,7 +162,11 @@ func isDirectoryAGitRepository(dir string) (bool, error) {
 }
 
 func openRecentRepo(app *App) bool {
-	for _, repoDir := range app.Config.GetAppState().RecentRepos {
+	appState, err := app.Config.ReadAppState()
+	if err != nil {
+		app.Log.Errorf("error when reading app state: %v", err)
+	}
+	for _, repoDir := range appState.RecentRepos {
 		if isRepo, _ := isDirectoryAGitRepository(repoDir); isRepo {
 			if err := os.Chdir(repoDir); err == nil {
 				// We're still in setup, before the gui exists, so we can't show the approval popup
@@ -231,10 +229,10 @@ func (app *App) setupRepo(
 			shouldInitRepo = false
 		case "quit":
 			fmt.Fprintln(os.Stderr, app.Tr.NotARepository)
-			os.Exit(1)
+			exit(1)
 		default:
 			fmt.Fprintln(os.Stderr, app.Tr.IncorrectNotARepository)
-			os.Exit(1)
+			exit(1)
 		}
 
 		if shouldInitRepo {
@@ -255,7 +253,7 @@ func (app *App) setupRepo(
 		}
 
 		fmt.Fprintln(os.Stderr, app.Tr.NoRecentRepositories)
-		os.Exit(1)
+		exit(1)
 	}
 
 	// Run this afterward so that the previous repo creation steps can run without this interfering
@@ -266,7 +264,7 @@ func (app *App) setupRepo(
 		response, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 
 		if shouldOpenRecent := strings.Trim(response, " \r\n") == "y"; !shouldOpenRecent {
-			os.Exit(0)
+			exit(0)
 		}
 
 		if openRecentRepo(app) {
@@ -274,7 +272,7 @@ func (app *App) setupRepo(
 		}
 
 		fmt.Println(app.Tr.NoRecentRepositories)
-		os.Exit(1)
+		exit(1)
 	}
 
 	return false, nil

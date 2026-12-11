@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -963,6 +965,145 @@ func TestBranchColorsMigration(t *testing.T) {
 				"    branchColorPatterns: 5\n",
 			expectedDidChange: true,
 			expectedChanges:   []string{moved},
+		},
+	}
+
+	for _, s := range scenarios {
+		t.Run(s.name, func(t *testing.T) {
+			changes := NewChangesSet()
+			actual, didChange, err := computeMigratedConfig("path doesn't matter", []byte(s.input), changes)
+			assert.NoError(t, err)
+			assert.Equal(t, s.expectedDidChange, didChange)
+			if didChange {
+				assert.Equal(t, s.expected, string(actual))
+			}
+			assert.Equal(t, s.expectedChanges, changes.ToSliceFromOldest())
+		})
+	}
+}
+
+func TestIgnoredConfigFiles(t *testing.T) {
+	dir := t.TempDir()
+	loadedPath := filepath.Join(dir, "loaded.yml")
+	ignoredPath := filepath.Join(dir, "ignored.yml")
+	assert.NoError(t, os.WriteFile(loadedPath, []byte("os:\n  edit: loaded-editor\n"), 0o644))
+	assert.NoError(t, os.WriteFile(ignoredPath, []byte("os:\n  edit: ignored-editor\n"), 0o644))
+
+	shouldIgnore := func(path string) bool { return path == ignoredPath }
+	appConfig := NewDummyAppConfig()
+	err := appConfig.ReloadUserConfigForRepo([]*ConfigFile{
+		{Path: loadedPath, Policy: ConfigFilePolicySkipIfMissing, ShouldIgnore: shouldIgnore},
+		{Path: ignoredPath, Policy: ConfigFilePolicySkipIfMissing, ShouldIgnore: shouldIgnore},
+	})
+	assert.NoError(t, err)
+
+	assert.Equal(t, "loaded-editor", appConfig.GetUserConfig().OS.Edit)
+	assert.Equal(t, []string{loadedPath}, appConfig.GetUserConfigPaths())
+	assert.Equal(t, []string{ignoredPath}, appConfig.GetIgnoredUserConfigPaths())
+}
+
+func TestIgnoredConfigFileOnReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	appConfig := NewDummyAppConfig()
+	err := appConfig.ReloadUserConfigForRepo([]*ConfigFile{
+		{Path: path, Policy: ConfigFilePolicySkipIfMissing, ShouldIgnore: func(string) bool { return true }},
+	})
+	assert.NoError(t, err)
+	assert.Empty(t, appConfig.GetIgnoredUserConfigPaths())
+
+	// A file that appears later is checked too
+	assert.NoError(t, os.WriteFile(path, []byte("os:\n  edit: my-editor\n"), 0o644))
+	err, didChange := appConfig.ReloadChangedUserConfigFiles()
+	assert.NoError(t, err)
+	assert.True(t, didChange)
+	assert.NotEqual(t, "my-editor", appConfig.GetUserConfig().OS.Edit)
+	assert.Equal(t, []string{path}, appConfig.GetIgnoredUserConfigPaths())
+
+	// An ignored file that doesn't change doesn't cause a reload
+	err, didChange = appConfig.ReloadChangedUserConfigFiles()
+	assert.NoError(t, err)
+	assert.False(t, didChange)
+
+	// A deleted file is no longer reported as ignored
+	assert.NoError(t, os.Remove(path))
+	err, didChange = appConfig.ReloadChangedUserConfigFiles()
+	assert.NoError(t, err)
+	assert.True(t, didChange)
+	assert.Empty(t, appConfig.GetIgnoredUserConfigPaths())
+}
+
+func TestSkipHookPrefixMigration(t *testing.T) {
+	converted := "Converted 'git.skipHookPrefix' to 'git.skipHookPrefixes'"
+
+	scenarios := []struct {
+		name              string
+		input             string
+		expected          string
+		expectedDidChange bool
+		expectedChanges   []string
+	}{
+		{
+			name:              "Empty input",
+			input:             "",
+			expectedDidChange: false,
+			expectedChanges:   []string{},
+		},
+		{
+			name: "No skipHookPrefix",
+			input: "git:\n" +
+				"  skipHookPrefixes:\n" +
+				"    - WIP\n",
+			expectedDidChange: false,
+			expectedChanges:   []string{},
+		},
+		{
+			name: "skipHookPrefix is converted to a list",
+			input: "git:\n" +
+				"  autoFetch: false\n" +
+				"  skipHookPrefix: WIP # comment\n" +
+				"  autoRefresh: false\n",
+			expected: "git:\n" +
+				"  autoFetch: false\n" +
+				"  skipHookPrefixes: # comment\n" +
+				"    - WIP\n" +
+				"  autoRefresh: false\n",
+			expectedDidChange: true,
+			expectedChanges:   []string{converted},
+		},
+		{
+			name: "Quoting is kept",
+			input: "git:\n" +
+				"  skipHookPrefix: \"[WIP]\"\n",
+			expected: "git:\n" +
+				"  skipHookPrefixes:\n" +
+				"    - \"[WIP]\"\n",
+			expectedDidChange: true,
+			expectedChanges:   []string{converted},
+		},
+		{
+			name: "Empty skipHookPrefix becomes an empty list",
+			input: "git:\n" +
+				"  skipHookPrefix: \"\"\n",
+			expected: "git:\n" +
+				"  skipHookPrefixes: []\n",
+			expectedDidChange: true,
+			expectedChanges:   []string{converted},
+		},
+		{
+			name: "skipHookPrefix is not a string",
+			input: "git:\n" +
+				"  skipHookPrefix: 5\n",
+			expectedDidChange: false,
+			expectedChanges:   []string{},
+		},
+		{
+			name: "skipHookPrefixes exists already",
+			input: "git:\n" +
+				"  skipHookPrefix: WIP\n" +
+				"  skipHookPrefixes:\n" +
+				"    - fixup!\n",
+			expectedDidChange: false,
+			expectedChanges:   []string{},
 		},
 	}
 

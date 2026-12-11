@@ -24,6 +24,7 @@ type ContextCommon struct {
 
 type IGuiCommon interface {
 	IPopupHandler
+	IWaitingStatus
 
 	LogAction(action string)
 	LogCommand(cmdStr string, isCommandLine bool)
@@ -95,9 +96,10 @@ type IGuiCommon interface {
 	ContextForKey(key ContextKey) Context
 
 	GetConfig() config.AppConfigurer
-	GetAppState() *config.AppState
-	SaveAppState() error
-	SaveAppStateAndLogError()
+	// Reads state.yml. If it can't be read, logs the error and returns the defaults.
+	ReadAppState() *config.AppState
+	// Calls update to change state.yml, and logs any error.
+	UpdateAppState(update func(state *config.AppState))
 
 	// Runs the given function on the UI thread (this is for things like showing a popup asking a user for input).
 	// Only necessary to call if you're not already on the UI thread i.e. you're inside a goroutine.
@@ -123,12 +125,6 @@ type IGuiCommon interface {
 	// For example, you may want a view's line to be focused only after that view is
 	// resized, if in accordion mode.
 	AfterLayout(f func() error)
-
-	// Wraps a function, attaching the given operation to the given item while
-	// the function is executing, and also causes the given context to be
-	// redrawn periodically. This allows the operation to be visualized with a
-	// spinning loader animation (e.g. when a branch is being pushed).
-	WithInlineStatus(item HasUrn, operation ItemOperation, contextKey ContextKey, f func(gocui.Task) error) error
 
 	// returns the gocui Gui struct. There is a good chance you don't actually want to use
 	// this struct and instead want to use another method above
@@ -178,13 +174,48 @@ type IPopupHandler interface {
 	ConfirmIf(condition bool, opts ConfirmOpts) error
 	// Shows a popup prompting the user for input.
 	Prompt(opts PromptOpts)
-	WithWaitingStatus(message string, f func(gocui.Task) error) error
-	WithWaitingStatusBlockingInput(opts WaitingStatusOpts, f func(gocui.Task) error) error
 	Menu(opts CreateMenuOptions) error
 	Toast(message string)
 	ErrorToast(message string)
 	SetToastFunc(func(string, ToastKind))
 	GetPromptInput() string
+}
+
+type IWaitingStatus interface {
+	// WithWaitingStatus wraps a function and shows a waiting status while the
+	// function is still executing. The function runs on a worker and counts as
+	// lazygit being busy, so lazygit refuses to switch repos until it returns.
+	// The background routines pause in the meantime, so that they don't refresh
+	// from an intermediate state of the operation.
+	WithWaitingStatus(message string, f func(gocui.Task) error) error
+
+	// WithBackgroundWaitingStatus shows a waiting status while f runs on a worker.
+	// Unlike WithWaitingStatus, it doesn't count as lazygit being busy, and it
+	// doesn't pause the background routines. Use it for work that has nothing to
+	// do with the repo, e.g. downloading an update, so that the user can keep
+	// working and even switch repos in the meantime.
+	WithBackgroundWaitingStatus(message string, f func() error) error
+
+	// WithWaitingStatusBlockingInput is like WithWaitingStatus, but it also blocks
+	// keyboard input for the whole duration of the operation: keys the user presses
+	// while it runs are buffered and replayed against the post-operation state (see
+	// gocui.BeginBlockingEvents). Use it for operations whose following keypress
+	// depends on the state they produce, e.g. ones that manipulate an in-progress
+	// rebase or otherwise rewrite commits, where a racing keypress would target the
+	// wrong commit or todo.
+	//
+	// Must be called on the UI thread, so that no keypress can slip through
+	// before input is blocked.
+	WithWaitingStatusBlockingInput(opts WaitingStatusOpts, f func(gocui.Task) error) error
+
+	// Wraps a function, attaching the given operation to the given item while
+	// the function is executing, and also causes the given context to be
+	// redrawn periodically. This allows the operation to be visualized with a
+	// spinning loader animation (e.g. when a branch is being pushed).
+	//
+	// Like WithWaitingStatus, the function runs on a worker and counts as
+	// lazygit being busy, and the background routines pause until it returns.
+	WithInlineStatus(item HasUrn, operation ItemOperation, contextKey ContextKey, f func(gocui.Task) error) error
 }
 
 type WaitingStatusOpts struct {
@@ -226,6 +257,11 @@ type CreateMenuOptions struct {
 	// user has started typing, instead of driving the menu. Only together with
 	// FilterAsYouType; the menu is then navigated with the non-printable keys.
 	PrintableKeysAlwaysFilter bool
+
+	// Called on the UI thread right before the menu is created; if it returns
+	// true, the menu isn't created. For menus that lazygit opens on its own,
+	// to check whether they would get in the user's way by then.
+	Skip func() bool
 }
 
 type CreatePopupPanelOpts struct {
@@ -439,11 +475,10 @@ type IStateAccessor interface {
 	GetRepoPathStack() *utils.Stack[RepoLocation]
 	GetRepoState() IRepoStateAccessor
 	GetDiffRendererConfigManager() *config.DiffRendererConfigManager
-	// tells us whether we're currently updating lazygit
-	GetUpdating() bool
-	SetUpdating(bool)
 	GetShowExtrasWindow() bool
 	SetShowExtrasWindow(bool)
+	GetSidePanelSizes() map[config.SidePanelLayout][]config.SidePanelSize
+	SetSidePanelSizes(map[config.SidePanelLayout][]config.SidePanelSize)
 	GetRetainOriginalDir() bool
 	SetRetainOriginalDir(bool)
 	GetItemOperation(item HasUrn) ItemOperation
@@ -501,10 +536,10 @@ type ErrQuitWithMessage struct {
 	Message string
 }
 
-func (e ErrQuitWithMessage) Error() string {
+func (e *ErrQuitWithMessage) Error() string {
 	return e.Message
 }
 
-func (e ErrQuitWithMessage) Unwrap() error {
+func (e *ErrQuitWithMessage) Unwrap() error {
 	return gocui.ErrQuit
 }

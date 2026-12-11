@@ -154,6 +154,14 @@ func (self *Shell) Merge(name string) *Shell {
 	return self.RunCommand([]string{"git", "merge", "--commit", "--no-ff", name})
 }
 
+func (self *Shell) CherryPick(ref string) *Shell {
+	return self.RunCommand([]string{"git", "cherry-pick", ref})
+}
+
+func (self *Shell) ContinueCherryPick() *Shell {
+	return self.RunCommand([]string{"git", "-c", "core.editor=true", "cherry-pick", "--continue"})
+}
+
 func (self *Shell) ContinueMerge() *Shell {
 	return self.RunCommand([]string{"git", "-c", "core.editor=true", "merge", "--continue"})
 }
@@ -404,6 +412,14 @@ func (self *Shell) RemoveRemoteBranch(remoteName string, branch string) *Shell {
 	return self
 }
 
+func (self *Shell) Pull() *Shell {
+	return self.RunCommand([]string{"git", "pull", "--no-edit"})
+}
+
+func (self *Shell) ContinueRebase() *Shell {
+	return self.RunCommand([]string{"git", "-c", "core.editor=true", "rebase", "--continue"})
+}
+
 func (self *Shell) HardReset(ref string) *Shell {
 	self.RunCommand([]string{"git", "reset", "--hard", ref})
 	return self
@@ -414,8 +430,8 @@ func (self *Shell) Stash(message string) *Shell {
 	return self
 }
 
-func (self *Shell) StartBisect(good string, bad string) *Shell {
-	self.RunCommand([]string{"git", "bisect", "start", good, bad})
+func (self *Shell) StartBisect(bad string, good string) *Shell {
+	self.RunCommand([]string{"git", "bisect", "start", bad, good})
 	return self
 }
 

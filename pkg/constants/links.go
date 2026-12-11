@@ -12,18 +12,17 @@ type Docs struct {
 }
 
 var Links = struct {
-	Docs        Docs
-	Issues      string
-	Donate      string
-	Discussions string
-	RepoUrl     string
-	Releases    string
+	Docs     Docs
+	Issues   string
+	RepoUrl  string
+	Releases string
+	// Released binaries link here, so the anchor must never change
+	InstallationInstructions string
 }{
-	RepoUrl:     "https://github.com/jesseduffield/lazygit",
-	Issues:      "https://github.com/jesseduffield/lazygit/issues",
-	Donate:      "https://github.com/sponsors/jesseduffield",
-	Discussions: "https://github.com/jesseduffield/lazygit/discussions",
-	Releases:    "https://github.com/jesseduffield/lazygit/releases",
+	RepoUrl:                  "https://github.com/jesseduffield/lazygit",
+	Issues:                   "https://github.com/jesseduffield/lazygit/issues",
+	Releases:                 "https://github.com/jesseduffield/lazygit/releases",
+	InstallationInstructions: "https://github.com/jesseduffield/lazygit#install-the-latest-release",
 	Docs: Docs{
 		CustomDiffRenderers: "https://github.com/jesseduffield/lazygit/blob/master/docs/Custom_DiffRenderers.md",
 		CustomKeybindings:   "https://github.com/jesseduffield/lazygit/blob/master/docs/keybindings/Custom_Keybindings.md",
