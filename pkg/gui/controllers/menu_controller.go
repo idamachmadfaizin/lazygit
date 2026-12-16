@@ -69,7 +69,8 @@ func (self *MenuController) GetKeybindings(opts types.KeybindingsOpts) []*types.
 // In a menu that filters as you type, the keys configured for driving the menu
 // may all be printable, and printable keys become filter text once the user
 // starts typing. These keys can't, so binding them on top guarantees that the
-// menu stays usable no matter how the keybindings are configured.
+// menu stays usable no matter how the keybindings are configured. Ctrl-j and
+// ctrl-k are there for vim users, whose j and k now type into the filter.
 func (self *MenuController) physicalKeyBindings(opts types.KeybindingsOpts) []*types.Binding {
 	candidates := []struct {
 		key        gocui.Key
@@ -87,6 +88,8 @@ func (self *MenuController) physicalKeyBindings(opts types.KeybindingsOpts) []*t
 		{gocui.NewKeyName(gocui.KeyEsc), opts.Config.Universal.Return, &types.Binding{Handler: self.close}},
 		{gocui.NewKeyName(gocui.KeyArrowUp), opts.Config.Universal.PrevItem, &types.Binding{Handler: self.listController.HandlePrevLine}},
 		{gocui.NewKeyName(gocui.KeyArrowDown), opts.Config.Universal.NextItem, &types.Binding{Handler: self.listController.HandleNextLine}},
+		{gocui.NewKeyStrMod("k", gocui.ModCtrl), opts.Config.Universal.PrevItem, &types.Binding{Handler: self.listController.HandlePrevLine}},
+		{gocui.NewKeyStrMod("j", gocui.ModCtrl), opts.Config.Universal.NextItem, &types.Binding{Handler: self.listController.HandleNextLine}},
 		{gocui.NewKeyName(gocui.KeyPgup), opts.Config.Universal.PrevPage, &types.Binding{Handler: self.listController.HandlePrevPage}},
 		{gocui.NewKeyName(gocui.KeyPgdn), opts.Config.Universal.NextPage, &types.Binding{Handler: self.listController.HandleNextPage}},
 		{gocui.NewKeyName(gocui.KeyHome), opts.Config.Universal.GotoTop, &types.Binding{Handler: self.listController.HandleGotoTop}},
