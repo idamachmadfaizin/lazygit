@@ -25,7 +25,7 @@ func NewTestDriver(gui integrationTypes.GuiDriver, shell *Shell, keys config.Key
 		gui:             gui,
 		keys:            keys,
 		inputDelay:      inputDelay,
-		assertionHelper: &assertionHelper{gui: gui},
+		assertionHelper: newAssertionHelper(gui),
 		shell:           shell,
 	}
 }
@@ -166,6 +166,13 @@ func (self *TestDriver) CursorIsHidden() *TestDriver {
 func (self *TestDriver) FocusIn() {
 	self.SetCaption("Focusing window")
 	self.gui.FocusIn()
+	self.Wait(self.inputDelay)
+}
+
+// FocusOut simulates the terminal window losing focus.
+func (self *TestDriver) FocusOut() {
+	self.SetCaption("Unfocusing window")
+	self.gui.FocusOut()
 	self.Wait(self.inputDelay)
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/jesseduffield/lazygit/pkg/gocui"
 	"github.com/jesseduffield/lazygit/pkg/gui/types"
 	integrationTypes "github.com/jesseduffield/lazygit/pkg/integration/types"
+	"github.com/jesseduffield/lazygit/pkg/ipc"
 	"github.com/stefanhaller/tcell/v3"
 )
 
@@ -165,6 +166,15 @@ func (self *GuiDriver) FocusIn() {
 	self.waitTillIdle()
 }
 
+// FocusOut simulates the terminal window losing focus.
+func (self *GuiDriver) FocusOut() {
+	self.gui.g.ReplayFocusEvent(gocui.NewTcellFocusEventWrapper(
+		tcell.NewEventFocus(false),
+	))
+
+	self.waitTillIdle()
+}
+
 func (self *GuiDriver) UpdateAppStateFile(update func(*config.AppState)) {
 	if err := self.gui.Config.UpdateAppState(update); err != nil {
 		self.Fail(fmt.Sprintf("Failed to update state.yml: %v", err))
@@ -218,6 +228,10 @@ func (self *GuiDriver) RefreshInBackground() {
 	self.gui.c.RefreshFromWorker(types.RefreshOptions{Background: true})
 
 	self.waitTillIdle()
+}
+
+func (self *GuiDriver) SendRequest(request ipc.Request) error {
+	return self.gui.handleRequest(request)
 }
 
 func (self *GuiDriver) PretendMergeOrRebaseStartedInLazygit() {

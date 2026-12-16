@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/jesseduffield/lazygit/pkg/config"
 	"github.com/jesseduffield/lazygit/pkg/constants"
 	"github.com/jesseduffield/lazygit/pkg/gui/types"
+	"github.com/sasha-s/go-deadlock"
 )
 
 const (
@@ -47,7 +47,7 @@ type Updater struct {
 
 	installing atomic.Bool
 
-	statusMutex sync.Mutex
+	statusMutex deadlock.Mutex
 	status      Status
 
 	// Replaced in tests
@@ -55,7 +55,7 @@ type Updater struct {
 
 	// Held while we replace the executable, so that lazygit doesn't exit in
 	// the middle of it
-	replaceMutex sync.Mutex
+	replaceMutex deadlock.Mutex
 }
 
 func NewUpdater(cmn *common.Common, config config.AppConfigurer) *Updater {
@@ -127,10 +127,12 @@ type Status struct {
 }
 
 // ChecksEnabled returns whether lazygit checks for updates regularly. It
-// doesn't if it has no version to compare with our releases, e.g. for a dev
-// build that isn't based on a release.
+// doesn't if the user turned the checks off by setting update.days to 0, or if
+// it has no version to compare with our releases, e.g. for a dev build that
+// isn't based on a release. Without the regular checks, lazygit doesn't tell
+// the user about an update on its own.
 func (u *Updater) ChecksEnabled() bool {
-	return u.currentVersion != nil
+	return u.currentVersion != nil && u.UserConfig().Update.Days > 0
 }
 
 // CheckForUpdateIfDue checks for an update if lazygit checks regularly, and
@@ -332,6 +334,10 @@ func (u *Updater) reminderPostponed(state *config.AppState) bool {
 // without asking the user, or nil if there's none. Don't call it on the UI
 // thread, because it accesses the file system.
 func (u *Updater) VersionToInstallInBackground() *types.VersionNumber {
+	if !u.ChecksEnabled() {
+		return nil
+	}
+
 	version := u.pendingVersion(u.readAppState())
 	if version == nil || !u.installsInBackground() {
 		return nil

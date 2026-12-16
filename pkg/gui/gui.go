@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -44,6 +45,7 @@ import (
 	"github.com/jesseduffield/lazygit/pkg/i18n"
 	"github.com/jesseduffield/lazygit/pkg/integration/components"
 	integrationTypes "github.com/jesseduffield/lazygit/pkg/integration/types"
+	"github.com/jesseduffield/lazygit/pkg/ipc"
 	"github.com/jesseduffield/lazygit/pkg/tasks"
 	"github.com/jesseduffield/lazygit/pkg/theme"
 	"github.com/jesseduffield/lazygit/pkg/updates"
@@ -97,9 +99,26 @@ type Gui struct {
 	viewPtmxMap map[string]oscommands.Pty
 	stopChan    chan struct{}
 
+	// Lets the requests that other lazygit processes send run on the UI thread
+	requestGate *requestGate
+
 	// when lazygit is opened outside a git directory we want to open to the most
 	// recent repo with the recent repos popup showing
 	showRecentRepos bool
+
+	// The line of a file whose origin to show once the repo that lazygit
+	// started in has loaded, as the --blame option asks. path is "" if there is
+	// none.
+	blameOnStartup struct {
+		path string
+		line int
+	}
+
+	// The range of lines of the file of the filter that the --line-range
+	// option asks to filter the commits by, as lines of the file in the
+	// working tree, or nil if there is none. The commits are filtered by these
+	// lines once the repo that lazygit started in has loaded.
+	filterLinesOnStartup *models.LineRange
 
 	Mutexes types.Mutexes
 
@@ -163,6 +182,9 @@ type Gui struct {
 	previousLanguageConfig string
 
 	integrationTest integrationTypes.IntegrationTest
+
+	// The file that writeFocusStateFile writes to, or empty if there is none
+	focusStateFile string
 
 	afterLayoutFuncs chan func() error
 }
@@ -284,6 +306,10 @@ type GuiRepoState struct {
 	// path (which runs on a worker for the async callers), and read from the
 	// files refresh worker, so it's atomic.
 	mergeOrRebaseStartedInLazygit atomic.Bool
+
+	// Whether lazygit has offered to write a commit-graph for the repo in
+	// this session. Read and written on the UI thread.
+	commitGraphOffered bool
 }
 
 var _ types.IRepoStateAccessor = new(GuiRepoState)
@@ -318,6 +344,14 @@ func (self *GuiRepoState) GetMergeOrRebaseStartedInLazygit() bool {
 
 func (self *GuiRepoState) SetMergeOrRebaseStartedInLazygit(value bool) {
 	self.mergeOrRebaseStartedInLazygit.Store(value)
+}
+
+func (self *GuiRepoState) GetCommitGraphOffered() bool {
+	return self.commitGraphOffered
+}
+
+func (self *GuiRepoState) SetCommitGraphOffered(value bool) {
+	self.commitGraphOffered = value
 }
 
 func (self *GuiRepoState) GetScreenMode() types.ScreenMode {
@@ -387,6 +421,8 @@ func (gui *Gui) onNewRepo(startArgs appTypes.StartArgs, contextKey types.Context
 	gui.toastIgnoredConfigFiles()
 
 	gui.g.SetFocusHandler(func(Focused bool) error {
+		gui.writeFocusStateFile(Focused)
+
 		if Focused {
 			gui.git.Config.DropConfigCache()
 
@@ -470,7 +506,7 @@ func (gui *Gui) onNewRepo(startArgs appTypes.StartArgs, contextKey types.Context
 		ctx, ok := gui.helpers.View.ContextForView(v.Name())
 		if ok {
 			if searchableContext, ok := ctx.(types.ISearchableContext); ok {
-				searchableContext.RenderSearchStatus(index, total)
+				gui.helpers.Search.RenderSearchMatchStatus(searchableContext, index, total)
 			}
 		}
 	})
@@ -775,29 +811,18 @@ func (gui *Gui) initialWindowViewNameMap(contextTree *context.ContextTree) *util
 
 func initialScreenMode(startArgs appTypes.StartArgs, config config.AppConfigurer) types.ScreenMode {
 	if startArgs.ScreenMode != "" {
-		return parseScreenModeArg(startArgs.ScreenMode)
+		return types.ParseScreenMode(startArgs.ScreenMode)
 	} else if startArgs.FilterPath != "" || startArgs.GitArg != appTypes.GitArgNone {
 		return types.SCREEN_HALF
 	}
 
-	return parseScreenModeArg(config.GetUserConfig().Gui.ScreenMode)
-}
-
-func parseScreenModeArg(screenModeArg string) types.ScreenMode {
-	switch screenModeArg {
-	case "half":
-		return types.SCREEN_HALF
-	case "full":
-		return types.SCREEN_FULL
-	default:
-		return types.SCREEN_NORMAL
-	}
+	return types.ParseScreenMode(config.GetUserConfig().Gui.ScreenMode)
 }
 
 func initialContext(contextTree *context.ContextTree, startArgs appTypes.StartArgs, bisectStarted bool) types.IListContext {
 	var initialContext types.IListContext = contextTree.Files
 
-	if startArgs.FilterPath != "" {
+	if startArgs.BlamePath != "" || startArgs.FilterPath != "" {
 		initialContext = contextTree.LocalCommits
 	} else if startArgs.GitArg != appTypes.GitArgNone {
 		switch startArgs.GitArg {
@@ -849,6 +874,7 @@ func NewGui(
 		RepoPathStack:         &utils.Stack[types.RepoLocation]{},
 		RepoStateMap:          map[Repo]*GuiRepoState{},
 		cherryPicking:         cherrypicking.New(),
+		requestGate:           newRequestGate(),
 		GuiLog:                []string{},
 
 		// initializing this to true for the time being; it will be reset to the
@@ -994,6 +1020,20 @@ func viewsBelongToSamePopupPanel(viewName string, otherViewName string) bool {
 
 // Run: setup the gui with keybindings and start the mainloop
 func (gui *Gui) Run(startArgs appTypes.StartArgs) error {
+	// Before the UI takes over the terminal, so that the user can read the
+	// error
+	var requestListener net.Listener
+	if startArgs.ListenPath != "" {
+		var err error
+		requestListener, err = ipc.Listen(startArgs.ListenPath)
+		if err != nil {
+			return &types.ErrQuitWithMessage{Message: utils.ResolvePlaceholderString(gui.c.Tr.CantListenForRequests,
+				map[string]string{"path": startArgs.ListenPath, "error": err.Error()})}
+		}
+		defer requestListener.Close()
+		cleanup.OnTermination(func() { requestListener.Close() })
+	}
+
 	g, err := gui.initGocui(Headless(), startArgs.IntegrationTest)
 	if err != nil {
 		return err
@@ -1004,6 +1044,9 @@ func (gui *Gui) Run(startArgs appTypes.StartArgs) error {
 	defer gui.g.Close()
 
 	g.ErrorHandler = gui.PopupHandler.ErrorHandler
+
+	gui.focusStateFile = startArgs.FocusStateFile
+	gui.writeFocusStateFile(g.IsFocused())
 
 	terminalName, terminalVersion := g.Terminal()
 	gui.c.Log.Infof("Terminal: %s %s", terminalName, terminalVersion)
@@ -1022,6 +1065,7 @@ func (gui *Gui) Run(startArgs appTypes.StartArgs) error {
 
 	gui.g.OnMouseMove = func(x, y int) {
 		gui.helpers.SidePanelResize.OnMouseMove(x, y)
+		gui.helpers.CommitMessageOverlay.OnMouseMove(x, y)
 	}
 	gui.g.InterceptMouse = func(ev gocui.MouseEvent) bool {
 		return gui.helpers.SidePanelResize.InterceptMouse(ev)
@@ -1047,10 +1091,6 @@ func (gui *Gui) Run(startArgs appTypes.StartArgs) error {
 	deadlock.Opts.LogBuf = utils.NewOnceWriter(os.Stderr, func() {
 		gui.g.Close()
 	})
-	// disable deadlock reporting if we're not running in debug mode, or if
-	// we're debugging an integration test. In this latter case, stopping at
-	// breakpoints and stepping through code can easily take more than 30s.
-	deadlock.Opts.Disable = !gui.Debug || os.Getenv(components.WAIT_FOR_DEBUGGER_ENV_VAR) != ""
 
 	gui.g.OnSearchEscape = func() error { gui.helpers.Search.Cancel(); return nil }
 
@@ -1060,6 +1100,9 @@ func (gui *Gui) Run(startArgs appTypes.StartArgs) error {
 		return err
 	}
 
+	gui.blameOnStartup.path, gui.blameOnStartup.line = startArgs.BlamePath, startArgs.BlameLine
+	gui.filterLinesOnStartup = startArgs.FilterLines
+
 	// onNewRepo must be called after g.SetManager because SetManager deletes keybindings
 	if err := gui.onNewRepo(startArgs, context.NO_CONTEXT); err != nil {
 		return err
@@ -1067,9 +1110,16 @@ func (gui *Gui) Run(startArgs appTypes.StartArgs) error {
 
 	gui.waitForIntro.Add(1)
 
-	gui.BackgroundRoutineMgr.startBackgroundRoutines()
+	// With --blame, lazygit is started to show where a line came from, and a
+	// fetch doesn't help with that. The fetches at the fetch interval still
+	// happen, since the user may go on to use lazygit for other things.
+	gui.BackgroundRoutineMgr.startBackgroundRoutines(startArgs.BlamePath == "")
 
 	gui.Helpers().SuspendResume.InstallResumeSignalHandler()
+
+	if requestListener != nil {
+		go utils.Safe(func() { ipc.Serve(requestListener, gui.handleRequest) })
+	}
 
 	gui.c.Log.Info("starting main loop")
 
@@ -1160,6 +1210,9 @@ func (gui *Gui) runSubprocessWithSuspense(subprocess *oscommands.CmdObj) (bool, 
 	gui.Mutexes.SubprocessMutex.Lock()
 	defer gui.Mutexes.SubprocessMutex.Unlock()
 
+	gui.requestGate.block(errors.New(gui.c.Tr.CantHandleRequestWhileSubprocessRuns))
+	defer gui.requestGate.unblock()
+
 	if err := gui.suspend(); err != nil {
 		return false, err
 	}
@@ -1211,6 +1264,13 @@ func (gui *Gui) loadNewRepo() error {
 		return err
 	}
 
+	// Before the refresh, so that it loads the commits that change the lines
+	if lines := gui.filterLinesOnStartup; lines != nil {
+		gui.filterLinesOnStartup = nil
+		filtering := &gui.c.Modes().Filtering
+		filtering.SetLines(gui.helpers.Mode.LinesInHead(filtering.GetPath(), *lines))
+	}
+
 	// On startup we don't want to block input during the initial refresh (it
 	// should be possible to press, say, `4` to jump to the commits panel right
 	// after startup without a delay), and we also want panels to show their
@@ -1229,6 +1289,14 @@ func (gui *Gui) loadNewRepo() error {
 		refresh = gui.c.RefreshBlockingInput
 	}
 	refresh(options)
+
+	// The blame doesn't need the commits yet; the jump waits for them
+	if blame := gui.blameOnStartup; blame.path != "" {
+		gui.blameOnStartup.path = ""
+		if err := gui.helpers.LineOrigin.ShowOriginOfFileLine(blame.path, blame.line); err != nil {
+			return err
+		}
+	}
 
 	if err := gui.os.UpdateWindowTitle(); err != nil {
 		return err

@@ -8,7 +8,6 @@ import (
 	standardErrors "errors"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/petermattis/goid"
 	"github.com/rivo/uniseg"
 	"github.com/samber/lo"
+	"github.com/sasha-s/go-deadlock"
 	"github.com/stefanhaller/tcell/v3"
 )
 
@@ -121,7 +121,7 @@ type MouseEvent struct {
 }
 
 type GuiMutexes struct {
-	ViewsMutex sync.Mutex
+	ViewsMutex deadlock.Mutex
 }
 
 type replayedEvents struct {
@@ -227,7 +227,7 @@ type Gui struct {
 	ShouldHandleMouseEvent func(view *View, key KeyName) bool
 
 	screen         tcell.Screen
-	suspendedMutex sync.Mutex
+	suspendedMutex deadlock.Mutex
 	suspended      bool
 
 	taskManager *TaskManager
@@ -876,7 +876,7 @@ type userEvent struct {
 // single wake. A token left over after a drain (because the drain happened to
 // empty the slice after the ring) just causes one harmless empty wake.
 type userEventQueue struct {
-	mutex    sync.Mutex
+	mutex    deadlock.Mutex
 	events   []userEvent
 	doorbell chan struct{}
 
@@ -1313,7 +1313,7 @@ func (g *Gui) handleEvent(ev *GocuiEvent) error {
 		g.lastInputTime.Store(time.Now().UnixNano())
 	}
 
-	if g.withholdingInput() && eventWithheldWhileBlocking(ev) {
+	if g.WithholdingInput() && eventWithheldWhileBlocking(ev) {
 		if ev.Type == eventKey || ev.Type == eventPaste {
 			// Buffer keys so they replay against fresh state on unblock. Buffer
 			// the start and end of a paste with them, so that pasted keys are
@@ -1365,10 +1365,10 @@ func (g *Gui) LastInputTime() time.Time {
 	return time.Unix(0, nanos)
 }
 
-// withholdingInput reports whether events are being kept from the handlers. They
+// WithholdingInput reports whether events are being kept from the handlers. They
 // are while a block is in force, and on until the keys it buffered have been
-// replayed.
-func (g *Gui) withholdingInput() bool {
+// replayed. Must be called on the UI thread.
+func (g *Gui) WithholdingInput() bool {
 	return g.blockInputCount > 0 || g.replayPending
 }
 
@@ -1646,7 +1646,7 @@ func (g *Gui) drawSubtitle(v *View, fgColor, bgColor Attribute) {
 
 // drawListFooter draws the footer of a list view, showing something like '1 of 10'
 func (g *Gui) drawListFooter(v *View, fgColor, bgColor Attribute) {
-	if len(v.buf.lines) == 0 {
+	if v.LinesHeight() == 0 {
 		return
 	}
 

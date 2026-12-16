@@ -5,6 +5,7 @@ import (
 	"github.com/jesseduffield/lazygit/pkg/config"
 	"github.com/jesseduffield/lazygit/pkg/gocui"
 	"github.com/jesseduffield/lazygit/pkg/gui/types"
+	"github.com/jesseduffield/lazygit/pkg/ipc"
 )
 
 // these interfaces are used by the gui package so that it knows what it needs
@@ -57,9 +58,16 @@ type GuiDriver interface {
 	// Simulate the terminal window regaining focus (which triggers a reload of
 	// changed config files)
 	FocusIn()
+	// Simulate the terminal window losing focus
+	FocusOut()
 	// Change state.yml the way another lazygit instance would, without
 	// changing what the running instance has read from it
 	UpdateAppStateFile(func(*config.AppState))
+	// Handle a request as if another lazygit process had sent it to the socket
+	// of the --listen option. Returns the error that the sender would get, once
+	// lazygit has accepted or rejected the request; it doesn't wait until
+	// lazygit is idle.
+	SendRequest(ipc.Request) error
 	// Simulate pasting text in a terminal that supports bracketed paste
 	Paste(string)
 	// Simulate a terminal dispatching focus-in immediately followed by a click,

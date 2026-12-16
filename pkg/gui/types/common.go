@@ -248,6 +248,11 @@ type CreateMenuOptions struct {
 	ColumnAlignment            []utils.Alignment
 	AllowFilteringKeybindings  bool
 	KeepConflictingKeybindings bool // if true, the keybindings that match essential bindings such as confirm or return will not be removed from menu items
+	// Keys that close the menu like cancelling does, in addition to the ones
+	// configured for that. In a menu that filters as you type, the printable ones
+	// among them stop closing it once the user starts typing a filter, because
+	// from then on they are filter text.
+	CloseKeys []gocui.Key
 	// if true, the menu has a filter row of its own and filters its items as the
 	// user types, instead of being filtered through the search prompt. Only for
 	// menus whose items don't have keybindings of their own, because those keys
@@ -420,6 +425,12 @@ type Model struct {
 	// one and the same
 	ReflogCommits []*models.Commit
 
+	// The commits of Commits that git log returned, with what the next
+	// refresh needs to reuse them; nil if it can't
+	CommitLog *git_commands.CommitLog
+	// The same for SubCommits
+	SubCommitLog *git_commands.CommitLog
+
 	BisectInfo                          *git_commands.BisectInfo
 	WorkingTreeStateAtLastCommitRefresh models.WorkingTreeState
 	CommitsWereFilteredAtLastRefresh    bool
@@ -508,6 +519,8 @@ type IRepoStateAccessor interface {
 	GetMainPanes() MainPanes
 	GetMergeOrRebaseStartedInLazygit() bool
 	SetMergeOrRebaseStartedInLazygit(bool)
+	GetCommitGraphOffered() bool
+	SetCommitGraphOffered(bool)
 }
 
 // startup stages so we don't need to load everything at once
@@ -529,6 +542,17 @@ const (
 	SCREEN_HALF
 	SCREEN_FULL
 )
+
+func ParseScreenMode(screenModeArg string) ScreenMode {
+	switch screenModeArg {
+	case "half":
+		return SCREEN_HALF
+	case "full":
+		return SCREEN_FULL
+	default:
+		return SCREEN_NORMAL
+	}
+}
 
 // Returning this error from a handler quits lazygit like gocui.ErrQuit does,
 // and then prints the message in the terminal.
