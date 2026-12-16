@@ -35,6 +35,10 @@ defaults:
 jobs:
   check-and-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: read
     steps:
       - name: Check for correct repository
         if: ${{ github.event_name != 'workflow_dispatch' && github.repository != 'stefanhaller/lazygit' }}
@@ -53,22 +57,8 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v7
         with:
-          repository: jesseduffield/lazygit
           ref: ${{ inputs.branch }}
-          token: ${{ secrets.LAZYGIT_RELEASE_PAT }}
           fetch-depth: 0
-
-      - name: Check that release.yml is up to date
-        run: |
-          # This workflow runs in a fork, but releases jesseduffield/lazygit, so
-          # its release.yml must match the one on jesseduffield/lazygit's master.
-          git fetch --quiet "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_SHA"
-
-          if ! git diff --quiet "$GITHUB_WORKFLOW_SHA" origin/master -- .github/workflows/release.yml; then
-            echo "Error: release.yml differs from the one on jesseduffield/lazygit's master."
-            echo "Update $GITHUB_REPOSITORY from there and run the workflow again."
-            exit 1
-          fi
 
       - name: Get Latest Tag
         run: |
@@ -127,7 +117,7 @@ jobs:
             exit 1
           fi
         env:
-          GITHUB_TOKEN: ${{ secrets.LAZYGIT_RELEASE_PAT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Calculate next version
         env:
@@ -182,7 +172,7 @@ jobs:
       - name: Create and Push Tag
         env:
           NEW_TAG: ${{ env.new_tag }}
-          GITHUB_TOKEN: ${{ secrets.LAZYGIT_RELEASE_PAT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -201,4 +191,4 @@ jobs:
           version: v2
           args: release --clean
         env:
-          GITHUB_TOKEN: ${{secrets.LAZYGIT_RELEASE_PAT}}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
